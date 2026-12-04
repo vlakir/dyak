@@ -18,8 +18,13 @@
     uv run python scripts/srv_gates.py --check      # есть ли зелёный прогон HEAD
     uv run python scripts/srv_gates.py --check --remote origin --branch T123-x
 
-Код выхода: 0 — зелёный прогон есть, 1 — красный или прогона нет, 2 — ошибка
-(нет VPN, токена, таймаут).
+Код выхода: 0 — зелёный прогон есть, 1 — красный прогон, 2 — прогон не начался
+или не появился, ошибка сети, нет токена, таймаут.
+
+Итогом считается прогон, появившийся после push. Повторный push того же коммита
+в ту же ветку нового прогона не запускает, а прежний (в том числе красный после
+сбоя srv) не выдаётся за итог: скрипт назовёт его номер, состояние и ссылку и
+предложит дождаться, проверить `--check` или отправить коммит другой веткой.
 
 Настройка — переменными окружения (умолчания в константах ниже):
 ``SRV_FORGEJO_URL``, ``SRV_FORGEJO_ORG``, ``SRV_FORGEJO_CA``,
@@ -47,7 +52,10 @@ import sys
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 #: Forgejo на srv (WireGuard).
 URL = os.environ.get('SRV_FORGEJO_URL', 'https://10.66.66.10:3443')
@@ -210,8 +218,19 @@ def green_run(project: str, sha: str) -> Run | None:
     return None
 
 
-def push(project: str, branch: str, sha: str) -> None:
-    """Отправить коммит веткой в песочницу; remote `srv-dev` — на её адрес."""
+def existing_runs(project: str, sha: str) -> list[Run]:
+    """Прогоны коммита, уже лежавшие в песочнице до push, новые первыми."""
+    try:
+        return runs(project + SANDBOX_SUFFIX, sha)
+    except SrvGatesError as exc:
+        if ' 404 ' not in str(exc):
+            raise
+        return []
+
+
+def push(project: str, branch: str, sha: str) -> list[Run]:
+    """Отправить коммит веткой в песочницу и вернуть прогоны, бывшие до push."""
+    before = existing_runs(project, sha)
     url = f'{URL.rstrip("/")}/{ORG}/{project}{SANDBOX_SUFFIX}.git'
     remotes = _git('remote').split()
     if SANDBOX_REMOTE in remotes:
@@ -231,15 +250,25 @@ def push(project: str, branch: str, sha: str) -> None:
     _say(f'push {sha[:12]} → {ORG}/{project}{SANDBOX_SUFFIX}, ветка {branch}')
     refspec = f'{sha}:refs/heads/{branch}'
     _git('push', '--force', '--no-verify', SANDBOX_REMOTE, refspec, env=env)
+    return before
 
 
-def wait(project: str, sha: str, timeout_s: float) -> Run:
-    """Дождаться окончания последнего прогона `gates` коммита в песочнице."""
+def wait(
+    project: str, sha: str, timeout_s: float, before: Sequence[Run] | None = None
+) -> Run:
+    """
+    Дождаться окончания прогона, запущенного этим push.
+
+    Прогоны из `before` (лежавшие в песочнице до push) не считаются: повторный
+    push того же коммита в ту же ветку нового прогона не запускает, и прежний
+    красный итог выдавался бы за итог только что отправленного кода.
+    """
     repo = project + SANDBOX_SUFFIX
+    known = {run.number for run in before or ()}
     started = time.monotonic()
     last = ''
     while True:
-        found = runs(repo, sha)
+        found = [run for run in runs(repo, sha) if run.number not in known]
         elapsed = time.monotonic() - started
         if found:
             newest = found[0]
@@ -251,10 +280,24 @@ def wait(project: str, sha: str, timeout_s: float) -> Run:
                 _say(f'  {newest.url}')
                 last = newest.status
         elif elapsed > APPEAR_S:
-            msg = (
-                f'За {APPEAR_S / 60:.0f} мин прогон {WORKFLOW} коммита {sha[:12]} в '
-                f'{ORG}/{repo} не появился (Actions выключены? нет workflow?).'
-            )
+            wait_min = f'{APPEAR_S / 60:.0f}'
+            where = f'{ORG}/{repo}'
+            if before:
+                newest = max(before, key=lambda run: run.number)
+                msg = (
+                    f'За {wait_min} мин нового прогона {WORKFLOW} не появилось: '
+                    f'коммит {sha[:12]} уже лежал в {where}, а повторный push '
+                    'того же коммита в ту же ветку прогона не запускает. '
+                    f'Прежний прогон #{newest.number} — {newest.status}: '
+                    f'{newest.url}. Дождитесь его и проверьте --check либо '
+                    'отправьте коммит другой веткой (--branch). Если srv только '
+                    'что перезапускался, прогон нового push мог и не успеть.'
+                )
+            else:
+                msg = (
+                    f'За {wait_min} мин прогон {WORKFLOW} коммита {sha[:12]} в '
+                    f'{where} не появился (Actions выключены? нет workflow?).'
+                )
             raise SrvGatesError(msg)
         if elapsed > timeout_s:
             msg = f'Прогон не кончился за {timeout_s / 60:.0f} мин — см. в Forgejo.'
@@ -321,11 +364,11 @@ def _full(args: argparse.Namespace, project: str) -> int:
         return 2
     if _git('status', '--porcelain', '--untracked-files=no'):
         _say('⚠ В рабочей копии незакоммиченные правки — на srv уйдёт только коммит.')
-    push(project, branch, sha)
+    before = push(project, branch, sha)
     if args.no_wait:
         _say(f'Прогон: {URL.rstrip("/")}/{ORG}/{project}{SANDBOX_SUFFIX}/actions')
         return 0
-    run = wait(project, sha, args.timeout * 60)
+    run = wait(project, sha, args.timeout * 60, before)
     mark = '✔' if run.green else '✖'
     _say(f'{mark} gates на srv для {sha[:12]}: {run.status}')
     _say(f'  {run.url}')
