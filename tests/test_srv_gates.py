@@ -148,9 +148,11 @@ def test_full_plan_passes_baseline_to_wait(
     seen: dict[str, object] = {}
     baseline = [run(7, 'failure')]
 
+    dropped: list[str] = []
     monkeypatch.setattr(g, 'project_name', lambda: 'djak')
     monkeypatch.setattr(g, 'push', lambda *_args: baseline)
     monkeypatch.setattr(g, '_git', lambda *args, **_kw: 'branch-name')
+    monkeypatch.setattr(g, 'drop_sandbox_branch', dropped.append)
     monkeypatch.setattr(
         g,
         'wait',
@@ -161,3 +163,64 @@ def test_full_plan_passes_baseline_to_wait(
     args = g._parse_args([])
     assert g._full(args, 'djak') == 0
     assert seen['before'] is baseline
+    assert dropped == ['branch-name']
+
+def test_drop_sandbox_branch_removes_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """После зелёного прогона ветка песочницы убирается."""
+    calls: list[tuple[str, ...]] = []
+
+    def git(*args: str, env: dict[str, str] | None = None) -> str:
+        del env
+        calls.append(args)
+        return ''
+
+    monkeypatch.setattr(g, '_git', git)
+    monkeypatch.setattr(g, 'token', lambda: 'secret')
+    g.drop_sandbox_branch('T160-x')
+    assert calls == [('push', '--delete', g.SANDBOX_REMOTE, 'T160-x')]
+
+
+def test_drop_sandbox_branch_does_not_fail_the_gate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Не удалось убрать ветку — говорим словами, гейт не падает."""
+
+    def git(*_args: str, env: dict[str, str] | None = None) -> str:
+        del env
+        msg = 'remote rejected'
+        raise g.SrvGatesError(msg)
+
+    monkeypatch.setattr(g, '_git', git)
+    monkeypatch.setattr(g, 'token', lambda: 'secret')
+    g.drop_sandbox_branch('T160-x')
+    assert 'убрать не удалось' in capsys.readouterr().out
+
+
+def test_red_run_keeps_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Красный прогон ветку оставляет: её разбирают."""
+    dropped: list[str] = []
+    monkeypatch.setattr(g, 'push', lambda *_a: [])
+    monkeypatch.setattr(g, 'wait', lambda *_a, **_k: run(9, 'failure'))
+    monkeypatch.setattr(g, 'drop_sandbox_branch', dropped.append)
+    monkeypatch.setattr(g, 'project_name', lambda: 'djak')
+    monkeypatch.setattr(g, '_git', lambda *a, **k: 'branch-name')
+    args = g._parse_args([])
+    assert g._full(args, 'djak') == 1
+    assert dropped == []
+
+
+def test_green_run_drops_branch_unless_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Зелёный прогон убирает ветку, а `--keep-branch` — нет."""
+    dropped: list[str] = []
+    monkeypatch.setattr(g, 'push', lambda *_a: [])
+    monkeypatch.setattr(g, 'wait', lambda *_a, **_k: run(9, 'success'))
+    monkeypatch.setattr(g, 'drop_sandbox_branch', dropped.append)
+    monkeypatch.setattr(g, 'project_name', lambda: 'djak')
+    monkeypatch.setattr(g, '_git', lambda *a, **k: 'branch-name')
+
+    assert g._full(g._parse_args([]), 'djak') == 0
+    assert dropped == ['branch-name']
+
+    dropped.clear()
+    assert g._full(g._parse_args(['--keep-branch']), 'djak') == 0
+    assert dropped == []

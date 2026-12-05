@@ -26,6 +26,11 @@
 сбоя srv) не выдаётся за итог: скрипт назовёт его номер, состояние и ссылку и
 предложит дождаться, проверить `--check` или отправить коммит другой веткой.
 
+После зелёного прогона ветка из песочницы убирается: прогон остаётся в
+истории Forgejo и находится по SHA, поэтому `--check` и слияние от ветки не
+зависят, а без уборки они копятся годами. Красный прогон ветку оставляет —
+её разбирают. `--keep-branch` уборку выключает.
+
 Настройка — переменными окружения (умолчания в константах ниже):
 ``SRV_FORGEJO_URL``, ``SRV_FORGEJO_ORG``, ``SRV_FORGEJO_CA``,
 ``SRV_FORGEJO_TOKEN_FILE`` (строка ``FORGEJO_TOKEN=`` — токен пользователя с
@@ -218,6 +223,18 @@ def green_run(project: str, sha: str) -> Run | None:
     return None
 
 
+def _sandbox_env() -> dict[str, str]:
+    """Окружение git с токеном в заголовке: не в argv, не в адресе, не в конфиге."""
+    return {
+        **os.environ,
+        'GIT_CONFIG_COUNT': '2',
+        'GIT_CONFIG_KEY_0': 'http.extraHeader',
+        'GIT_CONFIG_VALUE_0': f'Authorization: token {token()}',
+        'GIT_CONFIG_KEY_1': 'http.sslCAInfo',
+        'GIT_CONFIG_VALUE_1': str(CA),
+    }
+
+
 def existing_runs(project: str, sha: str) -> list[Run]:
     """Прогоны коммита, уже лежавшие в песочнице до push, новые первыми."""
     try:
@@ -239,18 +256,29 @@ def push(project: str, branch: str, sha: str) -> list[Run]:
         _git('remote', 'add', SANDBOX_REMOTE, url)
     # Токен — заголовком через переменные окружения git, а не в адресе или argv:
     # так он не оседает ни в `.git/config`, ни в списке процессов.
-    env = {
-        **os.environ,
-        'GIT_CONFIG_COUNT': '2',
-        'GIT_CONFIG_KEY_0': 'http.extraHeader',
-        'GIT_CONFIG_VALUE_0': f'Authorization: token {token()}',
-        'GIT_CONFIG_KEY_1': 'http.sslCAInfo',
-        'GIT_CONFIG_VALUE_1': str(CA),
-    }
+    env = _sandbox_env()
     _say(f'push {sha[:12]} → {ORG}/{project}{SANDBOX_SUFFIX}, ветка {branch}')
     refspec = f'{sha}:refs/heads/{branch}'
     _git('push', '--force', '--no-verify', SANDBOX_REMOTE, refspec, env=env)
     return before
+
+
+def drop_sandbox_branch(branch: str) -> None:
+    """
+    Убрать ветку из песочницы после зелёного прогона.
+
+    Прогон остаётся в истории Forgejo и находится по SHA, поэтому `--check` и
+    слияние не зависят от самой ветки. Без уборки ветки копятся годами: в
+    песочнице мобильного их было под сотню, и свежую задачу среди них не найти.
+    Удаление не критично для гейта: не вышло — говорим словами и идём дальше.
+    """
+    env = _sandbox_env()
+    try:
+        _git('push', '--delete', SANDBOX_REMOTE, branch, env=env)
+    except SrvGatesError as exc:
+        _say(f'⚠ ветку песочницы {branch} убрать не удалось: {exc}')
+        return
+    _say(f'ветка песочницы {branch} убрана')
 
 
 def wait(
@@ -331,6 +359,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument('--branch', help='имя ветки (умолч. текущая)')
     parser.add_argument('--no-wait', action='store_true', help='только push, не ждать')
     parser.add_argument(
+        '--keep-branch',
+        action='store_true',
+        help='не удалять ветку песочницы после зелёного прогона',
+    )
+    parser.add_argument(
         '--timeout', type=float, default=120.0, help='сколько ждать прогон, мин (120)'
     )
     return parser.parse_args(argv)
@@ -369,6 +402,8 @@ def _full(args: argparse.Namespace, project: str) -> int:
         _say(f'Прогон: {URL.rstrip("/")}/{ORG}/{project}{SANDBOX_SUFFIX}/actions')
         return 0
     run = wait(project, sha, args.timeout * 60, before)
+    if run.green and not args.keep_branch:
+        drop_sandbox_branch(branch)
     mark = '✔' if run.green else '✖'
     _say(f'{mark} gates на srv для {sha[:12]}: {run.status}')
     _say(f'  {run.url}')
