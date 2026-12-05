@@ -177,7 +177,7 @@ def test_drop_sandbox_branch_removes_branch(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(g, '_git', git)
     monkeypatch.setattr(g, 'token', lambda: 'secret')
     g.drop_sandbox_branch('T160-x')
-    assert calls == [('push', '--delete', g.SANDBOX_REMOTE, 'T160-x')]
+    assert calls[-1] == ('push', '--delete', g.SANDBOX_REMOTE, 'T160-x')
 
 
 def test_drop_sandbox_branch_does_not_fail_the_gate(
@@ -224,3 +224,31 @@ def test_green_run_drops_branch_unless_kept(monkeypatch: pytest.MonkeyPatch) -> 
     dropped.clear()
     assert g._full(g._parse_args(['--keep-branch']), 'djak') == 0
     assert dropped == []
+
+def test_retry_family_sweeps_other_names_of_same_task() -> None:
+    """Перезапуск `T147-r2` подметает и прежнее имя задачи `T147-sandbox-cleanup`."""
+    names = {
+        'T147-sandbox-cleanup',
+        'T147-r2',
+        'T147-r3',
+        'T148-other-task',
+        'T14-fake',
+        'T1470-else',
+    }
+    assert g.retry_family('T147-r2', names) == [
+        'T147-r2',
+        'T147-r3',
+        'T147-sandbox-cleanup',
+    ]
+
+
+def test_retry_family_keeps_other_tasks() -> None:
+    """Ветки других номеров и похожих префиксов не трогаются."""
+    names = {'T147-r2', 'T148-x', 'T1470-y', 'T14-z'}
+    assert g.retry_family('T147-r2', names) == ['T147-r2']
+
+
+def test_retry_family_without_task_id_takes_own_retries() -> None:
+    """Ветка без T-ID: только сама и её `-rN`, без чужих имён."""
+    names = {'rules/x', 'rules/x-r1', 'rules/x-r2', 'rules/xy', 'rules/x-other'}
+    assert g.retry_family('rules/x', names) == ['rules/x', 'rules/x-r1', 'rules/x-r2']

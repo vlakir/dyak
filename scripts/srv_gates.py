@@ -263,22 +263,60 @@ def push(project: str, branch: str, sha: str) -> list[Run]:
     return before
 
 
+def sandbox_branches(env: dict[str, str]) -> set[str]:
+    """Имена веток песочницы; перечислить не вышло — пустое множество."""
+    try:
+        out = _git('ls-remote', '--heads', SANDBOX_REMOTE, env=env)
+    except SrvGatesError as exc:
+        _say(f'⚠ ветки песочницы не перечислить: {exc}')
+        return set()
+    return {
+        line.split()[-1].removeprefix('refs/heads/')
+        for line in out.splitlines()
+        if line.strip()
+    }
+
+
+def retry_family(branch: str, names: set[str]) -> list[str]:
+    """
+    Ветки той же задачи: сама, её перезапуски `-rN` и другие её имена.
+
+    Перезапуск после красного прогона шёл другой веткой (`T147-r2` вместо
+    `T147-sandbox-cleanup`), и прежняя ветка оставалась навсегда. Поэтому семья
+    определяется номером задачи: у ветки с `T<NNN>` в начале это все ветки того же
+    номера, у остальных — только сама ветка и её `-rN`.
+
+    Песочница — рабочая копия, а не история: в неё пушат с `--force`, и ветки
+    задач там черновики. Ветки других номеров не трогаются никогда.
+    """
+    match = re.match(r'^(T\d+)(?:-|$)', branch)
+    if match:
+        pattern = re.compile(rf'^{re.escape(match.group(1))}(?:-.*)?$')
+        return sorted(name for name in names if pattern.fullmatch(name))
+    pattern = re.compile(rf'^{re.escape(branch)}(?:-r\d+)?$')
+    return sorted(name for name in names if pattern.fullmatch(name))
+
+
 def drop_sandbox_branch(branch: str) -> None:
     """
-    Убрать ветку из песочницы после зелёного прогона.
+    Убрать ветки задачи из песочницы после зелёного прогона.
 
     Прогон остаётся в истории Forgejo и находится по SHA, поэтому `--check` и
-    слияние не зависят от самой ветки. Без уборки ветки копятся годами: в
+    слияние не зависят от самих веток. Без уборки ветки копятся годами: в
     песочнице мобильного их было под сотню, и свежую задачу среди них не найти.
     Удаление не критично для гейта: не вышло — говорим словами и идём дальше.
     """
     env = _sandbox_env()
-    try:
-        _git('push', '--delete', SANDBOX_REMOTE, branch, env=env)
-    except SrvGatesError as exc:
-        _say(f'⚠ ветку песочницы {branch} убрать не удалось: {exc}')
+    names = sandbox_branches(env)
+    victims = retry_family(branch, names) if names else [branch]
+    if not victims:
         return
-    _say(f'ветка песочницы {branch} убрана')
+    try:
+        _git('push', '--delete', SANDBOX_REMOTE, *victims, env=env)
+    except SrvGatesError as exc:
+        _say(f'⚠ ветки песочницы {", ".join(victims)} убрать не удалось: {exc}')
+        return
+    _say(f'ветки песочницы убраны: {", ".join(victims)}')
 
 
 def wait(
