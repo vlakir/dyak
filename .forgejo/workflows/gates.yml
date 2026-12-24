@@ -15,7 +15,13 @@ defaults:
 jobs:
   gates:
     runs-on: clone
-    timeout-minutes: 60
+    # Потолок задания (T043, правило srv-ci T1115 `docs/howto/ci-admission.md`):
+    # очередь RAM 60 + клонирование 15 + загрузка 15 + `--timeout` 55 + запас 10
+    # = 155 минут. По 15 — из-за `--clone-boot-timeout 900`: без него `srv-gates-run`
+    # отводит на клонирование и на загрузку по 60. Ожидание памяти `pve-job` идёт внутри
+    # шага; при прежних 60 раннер снимал задание посреди проверок. Поменяли `--timeout`,
+    # `--clone-boot-timeout` или профиль клона — пересчитать.
+    timeout-minutes: 155
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,7 +31,7 @@ jobs:
       - name: Гейты в клоне
         run: |
           srv-gates-run run --project dyak \
-            --clone-cores 4 --clone-memory 8192 --timeout 3300 \
+            --clone-cores 4 --clone-memory 8192 --clone-boot-timeout 900 --timeout 3300 \
             --job-memory 4g --job-cpus 4
 
       - uses: forgejo/upload-artifact@v4
